@@ -160,6 +160,25 @@ else
     # 运行时连平台自用 Redis(6380), 覆盖 main.py 里 6379 的默认值
     export AS_REDIS_PORT="$REDIS_PORT"
     cd "$BASE_DIR/examples/platform_agent_service"
+    # SAC 应用控制策略会拦截 .pyd 的首次加载(报"应用程序控制策略已
+    # 阻止此文件"), 前台重试一次即放行(2026-12-14 排障实证: sqlalchemy
+    # 与 asyncpg 的 C 扩展均如此)。先用前台进程把启动链路的 C 扩展预热
+    # 一遍再 nohup, 避免后台进程冷加载被拦; 预热失败不阻断启动(仅记录)。
+    PYTHONIOENCODING=utf-8 "$BASE_DIR/.venv/Scripts/python.exe" - <<'PY' \
+        >> "$LOG_DIR/backend.log" 2>&1 || true
+import importlib
+mods = ["sqlalchemy", "sqlalchemy.ext.asyncio", "greenlet", "asyncpg",
+        "pydantic_core", "markupsafe", "multidict", "yarl", "frozenlist",
+        "propcache", "charset_normalizer", "aiohttp", "websockets",
+        "cryptography", "redis", "yaml", "jiter"]
+for m in mods:
+    for attempt in (1, 2):
+        try:
+            importlib.import_module(m)
+            break
+        except Exception as exc:
+            print(f"[warmup] {m} attempt {attempt}: {exc}")
+PY
     nohup "$BASE_DIR/.venv/Scripts/python.exe" main.py \
         >> "$LOG_DIR/backend.log" 2>&1 &
     BACKEND_PID=$!
@@ -222,6 +241,22 @@ else
         echo "===== $(date '+%Y-%m-%d %H:%M:%S') platform starting ====="
     } >> "$LOG_DIR/platform.log"
     cd "$BASE_DIR/platform/backend"
+    # 同第 3 步: 先前台预热 C 扩展(防 SAC 首次加载拦截), 失败不阻断
+    PYTHONIOENCODING=utf-8 .venv/Scripts/python.exe - <<'PY' \
+        >> "$LOG_DIR/platform.log" 2>&1 || true
+import importlib
+mods = ["sqlalchemy", "sqlalchemy.ext.asyncio", "greenlet", "asyncpg",
+        "pydantic_core", "markupsafe", "rpds", "cryptography", "websockets",
+        "httptools", "watchfiles", "lxml", "yaml", "uvicorn", "fastapi",
+        "alembic"]
+for m in mods:
+    for attempt in (1, 2):
+        try:
+            importlib.import_module(m)
+            break
+        except Exception as exc:
+            print(f"[warmup] {m} attempt {attempt}: {exc}")
+PY
     # 幂等: 无待执行迁移时为空操作
     .venv/Scripts/python.exe -m alembic upgrade head >> "$LOG_DIR/platform.log" 2>&1
     nohup .venv/Scripts/python.exe -m uvicorn app.main:app \
